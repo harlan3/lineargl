@@ -1,7 +1,8 @@
 //
 // Controls:
 //   - Mouse wheel: zoom (or +/- keys if wheel not supported)
-//   - Left drag: pan
+//   - Left drag or mouse-wheel click/drag: pan
+//   - Right drag (third mouse button): rotate around the hierarchy center
 //   - L: toggle leaf-only labels
 //   - V: toggle layout orientation (Horizontal <-> Vertical)
 //   - F: toggle fullscreen
@@ -29,7 +30,9 @@
 static bool  LABEL_LEAVES_ONLY  = false;   // press 'L' to toggle
 
 // Linear layout spacing
-static float LEVEL_GAP          = 65.0f;   // distance per depth level
+// LEVEL_GAP is the clear distance between the end of one capsule tier and
+// the start of the next tier.  Capsule widths are added automatically.
+static float LEVEL_GAP          = 25.0f;
 static float SIBLING_GAP        = 40.0f;   // spacing between adjacent leaves
 
 enum class LayoutOrientation { Horizontal, Vertical };
@@ -46,13 +49,11 @@ static float BEZIER_BEND_FACTOR = 0.75f;
 static void* LABEL_STROKE_FONT  = GLUT_STROKE_ROMAN;
 static float LABEL_STROKE_SCALE = 0.060f; // world scaling; tune for your data
 
-// Label offset from node circle (world units)
-static float LABEL_VERT_OFFSET  = 5.0f;   // in vert mode, distance away from node
-static float LABEL_HORZ_OFFSET  = 10.0f;  // in horz mode, distance away from node
-
-// Endpoint circles
-static float ENDPOINT_RADIUS    = 3.0f;  // world units
-static int   CIRCLE_SEGS        = 18;
+// Capsule geometry around each label (world units)
+static float CAPSULE_PAD_X      = 5.0f;
+static float CAPSULE_PAD_Y      = 3.0f;
+static float STROKE_FONT_HEIGHT = 119.0f; // nominal GLUT_STROKE_ROMAN height
+static int   CAPSULE_ARC_SEGS   = 16;     // segments per rounded end
 
 // Base view height in world units (used for ortho & pixel->world conversion)
 static float BASE_HALF_H        = 400.0f;
@@ -80,7 +81,8 @@ static int   g_winH = 900;
 static float g_zoom = 1.0f;
 static float g_panX = 0.0f, g_panY = 0.0f;
 
-static bool  g_dragging = false;
+enum class DragMode { None, Pan, Rotate };
+static DragMode g_dragMode = DragMode::None;
 static int   g_lastMouseX = 0, g_lastMouseY = 0;
 
 static bool g_fullscreen = false;
@@ -89,22 +91,78 @@ static int  g_winW_prev = 1000, g_winH_prev = 900;    // restore size
 
 static float g_rotDeg = 0.0f;
 
-static void drawFilledCircle(float cx, float cy, float r, int segs) {
-    glBegin(GL_TRIANGLE_FAN);
-    glVertex2f(cx, cy);
-    for (int i = 0; i <= segs; ++i) {
-        float a = (2.0f * float(M_PI)) * (float(i) / float(segs));
-        glVertex2f(cx + std::cos(a) * r, cy + std::sin(a) * r);
-    }
-    glEnd();
-}
-
 enum class TextAlign { Start, Center, End };
 
 static float strokeTextWidth(void* font, const std::string& s) {
     float w = 0.0f;
     for (unsigned char c : s) w += float(glutStrokeWidth(font, c));
     return w;
+}
+
+static bool labelIsVisible(const Node* n) {
+    return (n == g_root.get()) || !LABEL_LEAVES_ONLY || n->children.empty();
+}
+
+static float capsuleHeight() {
+    return STROKE_FONT_HEIGHT * LABEL_STROKE_SCALE + 2.0f * CAPSULE_PAD_Y;
+}
+
+static float capsuleLength(const Node* n) {
+    if (!labelIsVisible(n)) return 0.0f;
+    float textLength = strokeTextWidth(LABEL_STROKE_FONT, n->text) * LABEL_STROKE_SCALE;
+    return std::max(capsuleHeight(), textLength + 2.0f * CAPSULE_PAD_X);
+}
+
+static void hierarchyAxis(float& ux, float& uy) {
+    if (g_layout == LayoutOrientation::Horizontal) {
+        ux = 1.0f; uy = 0.0f;
+    } else {
+        ux = 0.0f; uy = -1.0f;
+    }
+}
+
+// Draw a capsule whose start point is (x,y) and whose long axis follows the
+// hierarchy direction.  Its endpoint is capsuleLength units farther along.
+static void drawCapsule(float x, float y, float length, float height) {
+    if (length <= 0.0f || height <= 0.0f) return;
+
+    float angleDeg = (g_layout == LayoutOrientation::Horizontal) ? 0.0f : -90.0f;
+    float r = 0.5f * height;
+    float leftCenter = r;
+    float rightCenter = std::max(r, length - r);
+
+    glPushMatrix();
+    glTranslatef(x, y, 0.0f);
+    glRotatef(angleDeg, 0.0f, 0.0f, 1.0f);
+
+    // White fill keeps any nearby geometry from showing through the label.
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBegin(GL_TRIANGLE_FAN);
+    glVertex2f(0.5f * length, 0.0f);
+    for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
+        float a = -0.5f * float(M_PI) + float(M_PI) * float(i) / float(CAPSULE_ARC_SEGS);
+        glVertex2f(rightCenter + std::cos(a) * r, std::sin(a) * r);
+    }
+    for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
+        float a = 0.5f * float(M_PI) + float(M_PI) * float(i) / float(CAPSULE_ARC_SEGS);
+        glVertex2f(leftCenter + std::cos(a) * r, std::sin(a) * r);
+    }
+    glEnd();
+
+    glColor4f(0.25f, 0.25f, 0.25f, 0.95f);
+    glLineWidth(1.0f);
+    glBegin(GL_LINE_LOOP);
+    for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
+        float a = -0.5f * float(M_PI) + float(M_PI) * float(i) / float(CAPSULE_ARC_SEGS);
+        glVertex2f(rightCenter + std::cos(a) * r, std::sin(a) * r);
+    }
+    for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
+        float a = 0.5f * float(M_PI) + float(M_PI) * float(i) / float(CAPSULE_ARC_SEGS);
+        glVertex2f(leftCenter + std::cos(a) * r, std::sin(a) * r);
+    }
+    glEnd();
+
+    glPopMatrix();
 }
 
 static void drawStrokeStringRotatedAligned(float x, float y,
@@ -177,14 +235,16 @@ static int computeDepthAndLeaves(Node* n, int depth) {
     return n->leafCount;
 }
 
-static void assignLinearPositions(Node* n, float& cursor, LayoutOrientation orient) {
+static void assignLinearPositions(Node* n, float& cursor,
+                                  LayoutOrientation orient,
+                                  const std::vector<float>& levelOffsets) {
     if (n->children.empty()) {
         if (orient == LayoutOrientation::Horizontal) {
-            n->x = float(n->depth) * LEVEL_GAP;
+            n->x = levelOffsets[n->depth];
             n->y = cursor;
         } else {
             n->x = cursor;
-            n->y = -float(n->depth) * LEVEL_GAP;
+            n->y = -levelOffsets[n->depth];
         }
         cursor += SIBLING_GAP;
         return;
@@ -195,7 +255,7 @@ static void assignLinearPositions(Node* n, float& cursor, LayoutOrientation orie
     bool first = true;
 
     for (auto& ch : n->children) {
-        assignLinearPositions(ch.get(), cursor, orient);
+        assignLinearPositions(ch.get(), cursor, orient, levelOffsets);
         float childCoord = (orient == LayoutOrientation::Horizontal) ? ch->y : ch->x;
         if (first) { firstCoord = lastCoord = childCoord; first = false; }
         else { lastCoord = childCoord; }
@@ -203,11 +263,11 @@ static void assignLinearPositions(Node* n, float& cursor, LayoutOrientation orie
 
     float mid = 0.5f * (firstCoord + lastCoord);
     if (orient == LayoutOrientation::Horizontal) {
-        n->x = float(n->depth) * LEVEL_GAP;
+        n->x = levelOffsets[n->depth];
         n->y = mid;
     } else {
         n->x = mid;
-        n->y = -float(n->depth) * LEVEL_GAP;
+        n->y = -levelOffsets[n->depth];
     }
 }
 
@@ -227,17 +287,47 @@ static void assignAnglesFromLinks(Node* n) {
 static void computeLayout() {
     computeDepthAndLeaves(g_root.get(), 0);
 
-    float cursor = 0.0f;
-    assignLinearPositions(g_root.get(), cursor, g_layout);
-
-    // Recenter around origin
-    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    // Reserve enough distance at each depth for the longest capsule in that
+    // tier, then leave LEVEL_GAP clear before the next tier begins.
+    std::vector<float> maxLengthByDepth;
     std::vector<Node*> stack;
     stack.push_back(g_root.get());
     while (!stack.empty()) {
         Node* n = stack.back(); stack.pop_back();
-        minX = std::min(minX, n->x); maxX = std::max(maxX, n->x);
-        minY = std::min(minY, n->y); maxY = std::max(maxY, n->y);
+        if (int(maxLengthByDepth.size()) <= n->depth)
+            maxLengthByDepth.resize(n->depth + 1, 0.0f);
+        maxLengthByDepth[n->depth] = std::max(maxLengthByDepth[n->depth], capsuleLength(n));
+        for (auto& ch : n->children) stack.push_back(ch.get());
+    }
+
+    std::vector<float> levelOffsets(maxLengthByDepth.size(), 0.0f);
+    for (size_t d = 1; d < levelOffsets.size(); ++d)
+        levelOffsets[d] = levelOffsets[d - 1] + maxLengthByDepth[d - 1] + LEVEL_GAP;
+
+    float cursor = 0.0f;
+    assignLinearPositions(g_root.get(), cursor, g_layout, levelOffsets);
+
+    // Recenter around the bounds of the capsules, not just their start points.
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    float halfH = 0.5f * capsuleHeight();
+    stack.push_back(g_root.get());
+    while (!stack.empty()) {
+        Node* n = stack.back(); stack.pop_back();
+        float length = capsuleLength(n);
+        if (g_layout == LayoutOrientation::Horizontal && length > 0.0f) {
+            minX = std::min(minX, n->x);
+            maxX = std::max(maxX, n->x + length);
+            minY = std::min(minY, n->y - halfH);
+            maxY = std::max(maxY, n->y + halfH);
+        } else if (g_layout == LayoutOrientation::Vertical && length > 0.0f) {
+            minX = std::min(minX, n->x - halfH);
+            maxX = std::max(maxX, n->x + halfH);
+            minY = std::min(minY, n->y - length);
+            maxY = std::max(maxY, n->y);
+        } else {
+            minX = std::min(minX, n->x); maxX = std::max(maxX, n->x);
+            minY = std::min(minY, n->y); maxY = std::max(maxY, n->y);
+        }
         for (auto& ch : n->children) stack.push_back(ch.get());
     }
     float cx = 0.5f * (minX + maxX);
@@ -272,16 +362,32 @@ static void bezier3(float p0x, float p0y,
     outy = b0*p0y + b1*p1y + b2*p2y + b3*p3y;
 }
 
+static void linkEndpoints(const Node* parent, const Node* child,
+                          float& p0x, float& p0y, float& p3x, float& p3y) {
+    float ux, uy;
+    hierarchyAxis(ux, uy);
+
+    // Outgoing edges leave the endpoint of the parent capsule. Incoming edges
+    // stop at the start point of the child capsule.
+    float parentLength = capsuleLength(parent);
+    p0x = parent->x + ux * parentLength;
+    p0y = parent->y + uy * parentLength;
+    p3x = child->x;
+    p3y = child->y;
+}
+
 static void drawLinkStraight(const Node* parent, const Node* child) {
+    float p0x, p0y, p3x, p3y;
+    linkEndpoints(parent, child, p0x, p0y, p3x, p3y);
     glBegin(GL_LINES);
-    glVertex2f(parent->x, parent->y);
-    glVertex2f(child->x,  child->y);
+    glVertex2f(p0x, p0y);
+    glVertex2f(p3x, p3y);
     glEnd();
 }
 
 static void drawLinkBezier(const Node* parent, const Node* child) {
-    float p0x = parent->x, p0y = parent->y;
-    float p3x = child->x,  p3y = child->y;
+    float p0x, p0y, p3x, p3y;
+    linkEndpoints(parent, child, p0x, p0y, p3x, p3y);
 
     float bend = BEZIER_BEND_FACTOR * LEVEL_GAP;
     float p1x, p1y, p2x, p2y;
@@ -312,40 +418,52 @@ static void drawEdgesRecursive(const Node* n) {
         if (LINKS_CURVED) drawLinkBezier(n, ch.get());
         else              drawLinkStraight(n, ch.get());
 
-        glColor4f(0.30f, 0.30f, 0.30f, 0.95f);
-        float r = ENDPOINT_RADIUS;
-        drawFilledCircle(n->x,  n->y,  r, CIRCLE_SEGS);
-        drawFilledCircle(ch->x, ch->y, r, CIRCLE_SEGS);
-
         drawEdgesRecursive(ch.get());
     }
 }
 
 static void drawLabelsRecursive(const Node* n) {
-    glColor4f(0.10f, 0.10f, 0.10f, 1.0f);
+    if (labelIsVisible(n)) {
+        float scale = LABEL_STROKE_SCALE;
+        float length = capsuleLength(n);
+        float height = capsuleHeight();
 
-    float scale = LABEL_STROKE_SCALE;
+        // The capsule always runs from the node's start point in the hierarchy
+        // direction, regardless of the readability flip applied to the text.
+        drawCapsule(n->x, n->y, length, height);
 
-    bool isLeaf = n->children.empty();
-    bool shouldDraw = (n == g_root.get()) || (!LABEL_LEAVES_ONLY || isLeaf);
-    if (shouldDraw) {
+        float baseAngleDeg = (g_layout == LayoutOrientation::Vertical) ? -90.0f : 0.0f;
+        float anglePassed = baseAngleDeg;
+        float screenAngleDeg = anglePassed + g_rotDeg;
+        while (screenAngleDeg > 180.0f) screenAngleDeg -= 360.0f;
+        while (screenAngleDeg <= -180.0f) screenAngleDeg += 360.0f;
 
-        float ax = n->x;
-        float ay;
+        TextAlign labelAlign = TextAlign::Start;
+        if (screenAngleDeg > 90.0f) {
+            anglePassed -= 180.0f;
+            labelAlign = TextAlign::End;
+        } else if (screenAngleDeg < -90.0f) {
+            anglePassed += 180.0f;
+            labelAlign = TextAlign::End;
+        }
 
-        if (g_layout == LayoutOrientation::Vertical)
-        	ay = n->y - (ENDPOINT_RADIUS + LABEL_VERT_OFFSET);
-        else
-        	ay = n->y - (ENDPOINT_RADIUS + LABEL_HORZ_OFFSET);
+        // Put the text just inside the capsule's start boundary.  If the text
+        // flips, End alignment makes it continue toward the capsule endpoint
+        // while remaining readable.
+        float ux, uy;
+        hierarchyAxis(ux, uy);
+        float ax = n->x + ux * CAPSULE_PAD_X;
+        float ay = n->y + uy * CAPSULE_PAD_X;
 
-        // Screen-space desired orientation
-        float desiredOnScreenDeg = (g_layout == LayoutOrientation::Vertical) ? -90.0f : 0.0f;
+        float textHeight = STROKE_FONT_HEIGHT * scale;
+        float baselineOffset = -0.5f * textHeight;
+        float a = anglePassed * float(M_PI) / 180.0f;
+        ax += -std::sin(a) * baselineOffset;
+        ay +=  std::cos(a) * baselineOffset;
 
-        // Counter-rotate scene rotation so label stays at desired screen orientation
-        float anglePassed = desiredOnScreenDeg - g_rotDeg;
-
+        glColor4f(0.10f, 0.10f, 0.10f, 1.0f);
         drawStrokeStringRotatedAligned(ax, ay, anglePassed, scale,
-                                       LABEL_STROKE_FONT, n->text, TextAlign::Start);
+                                       LABEL_STROKE_FONT, n->text, labelAlign);
     }
 
     for (const auto& ch : n->children) drawLabelsRecursive(ch.get());
@@ -395,7 +513,10 @@ static void keyboard(unsigned char key, int, int) {
     if (key == '+' || key == '=') g_zoom = std::min(20.0f, g_zoom * 1.1f);
     if (key == '-' || key == '_') g_zoom = std::max(0.1f,  g_zoom * 0.9f);
 
-    if (key == 'l' || key == 'L') LABEL_LEAVES_ONLY = !LABEL_LEAVES_ONLY;
+    if (key == 'l' || key == 'L') {
+        LABEL_LEAVES_ONLY = !LABEL_LEAVES_ONLY;
+        computeLayout();
+    }
 
     // Toggle layout orientation
     if (key == 'v' || key == 'V') {
@@ -428,13 +549,23 @@ static void keyboard(unsigned char key, int, int) {
 }
 
 static void mouse(int button, int state, int x, int y) {
-    if (button == GLUT_LEFT_BUTTON) {
+    if (button == GLUT_MIDDLE_BUTTON) {
         if (state == GLUT_DOWN) {
-            g_dragging = true;
+            g_dragMode = DragMode::Pan;
             g_lastMouseX = x;
             g_lastMouseY = y;
-        } else {
-            g_dragging = false;
+        } else if (g_dragMode == DragMode::Pan) {
+            g_dragMode = DragMode::None;
+        }
+    }
+
+    if (button == GLUT_RIGHT_BUTTON) {
+        if (state == GLUT_DOWN) {
+            g_dragMode = DragMode::Rotate;
+            g_lastMouseX = x;
+            g_lastMouseY = y;
+        } else if (g_dragMode == DragMode::Rotate) {
+            g_dragMode = DragMode::None;
         }
     }
 
@@ -450,19 +581,42 @@ static void mouse(int button, int state, int x, int y) {
 }
 
 static void motion(int x, int y) {
-    if (!g_dragging) return;
+    if (g_dragMode == DragMode::None) return;
 
     int dx = x - g_lastMouseX;
     int dy = y - g_lastMouseY;
-    g_lastMouseX = x;
-    g_lastMouseY = y;
 
     float viewHalfH = BASE_HALF_H / g_zoom;
     float worldPerPixel = (2.0f * viewHalfH) / float(std::max(1, g_winH));
 
-    g_panX -= float(dx) * worldPerPixel;
-    g_panY += float(dy) * worldPerPixel;
+    if (g_dragMode == DragMode::Pan) {
+        g_panX -= float(dx) * worldPerPixel;
+        g_panY += float(dy) * worldPerPixel;
+    } else if (g_dragMode == DragMode::Rotate) {
+        // The centered hierarchy origin appears at this screen-space point
+        // after the current pan transform.
+        float centerX = 0.5f * float(g_winW) - g_panX / worldPerPixel;
+        float centerY = 0.5f * float(g_winH) + g_panY / worldPerPixel;
 
+        float oldAngle = std::atan2(float(g_lastMouseY) - centerY,
+                                    float(g_lastMouseX) - centerX);
+        float newAngle = std::atan2(float(y) - centerY,
+                                    float(x) - centerX);
+        float deltaDeg = (newAngle - oldAngle) * (180.0f / float(M_PI));
+
+        // Normalize across the atan2 discontinuity so rotation remains smooth.
+        if (deltaDeg > 180.0f) deltaDeg -= 360.0f;
+        else if (deltaDeg < -180.0f) deltaDeg += 360.0f;
+
+        // Screen-space angles increase clockwise because Y points downward;
+        // OpenGL's positive Z rotation is counter-clockwise.
+        g_rotDeg -= deltaDeg;
+        if (g_rotDeg > 180.0f) g_rotDeg -= 360.0f;
+        else if (g_rotDeg < -180.0f) g_rotDeg += 360.0f;
+    }
+
+    g_lastMouseX = x;
+    g_lastMouseY = y;
     glutPostRedisplay();
 }
 
@@ -472,9 +626,8 @@ int main(int argc, char** argv) {
     g_root = loadFreeMind(path);
     if (!g_root) return 1;
 
-    computeLayout();
-
     glutInit(&argc, argv);
+    computeLayout();
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA);
     glutInitWindowSize(g_winW, g_winH);
     glutInitWindowPosition(g_winX, g_winY);
