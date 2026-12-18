@@ -1,12 +1,34 @@
+/*
+ *  Linear GL
+ *
+ *  Copyright (C) 2027 Harlan Murphy
+ *  Orbis Software - orbisoftware@gmail.com
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
 //
 // Controls:
 //   - Mouse wheel: zoom (or +/- keys if wheel not supported)
 //   - Left drag or mouse-wheel click/drag: pan
-//   - Right drag (third mouse button): rotate around the hierarchy center
-//   - L: toggle leaf-only labels
-//   - V: toggle layout orientation (Horizontal <-> Vertical)
+//   - Right drag (third mouse button): rotation is disabled
+//   - H: set horizontal orientation
+//   - V: set vertical orientation
+//   - Click a circle beside a node: expand/collapse its children
+//   - E: expand the base node and every child node
+//   - C: collapse the base node and every child node
 //   - F: toggle fullscreen
-//   - C: toggle curved Bezier links vs straight links
 //   - ESC: quit
 
 #include <cstdio>
@@ -36,10 +58,10 @@ static float LEVEL_GAP          = 25.0f;
 static float SIBLING_GAP        = 40.0f;   // spacing between adjacent leaves
 
 enum class LayoutOrientation { Horizontal, Vertical };
-static LayoutOrientation g_layout = LayoutOrientation::Vertical; // press 'V' to toggle
+static LayoutOrientation g_layout = LayoutOrientation::Vertical; // H = horizontal, V = vertical
 
 // Links
-static bool  LINKS_CURVED       = true;    // press 'C' to toggle
+static bool  LINKS_CURVED       = true;    // curved links enabled
 static int   BEZIER_SAMPLES     = 28;      // segments per edge curve (if LINKS_CURVED)
 
 // Less curvy control: lower = straighter
@@ -63,6 +85,7 @@ struct Node {
     std::string text;
     Node* parent = nullptr;
     std::vector<std::unique_ptr<Node>> children;
+    bool expanded = false;  // Nodes begin collapsed; the circle toggles child visibility.
 
     int depth = 0;
     int leafCount = 0;
@@ -81,15 +104,13 @@ static int   g_winH = 900;
 static float g_zoom = 1.0f;
 static float g_panX = 0.0f, g_panY = 0.0f;
 
-enum class DragMode { None, Pan, Rotate };
+enum class DragMode { None, Pan };
 static DragMode g_dragMode = DragMode::None;
 static int   g_lastMouseX = 0, g_lastMouseY = 0;
 
 static bool g_fullscreen = false;
 static int  g_winX = 100, g_winY = 100;               // restore position
 static int  g_winW_prev = 1000, g_winH_prev = 900;    // restore size
-
-static float g_rotDeg = 0.0f;
 
 enum class TextAlign { Start, Center, End };
 
@@ -135,10 +156,11 @@ static void drawCapsule(float x, float y, float length, float height) {
     glTranslatef(x, y, 0.0f);
     glRotatef(angleDeg, 0.0f, 0.0f, 1.0f);
 
-    // White fill keeps any nearby geometry from showing through the label.
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-    glBegin(GL_TRIANGLE_FAN);
-    glVertex2f(0.5f * length, 0.0f);
+    // RGB(66, 139, 202) fill keeps nearby geometry from showing through the label.
+    glColor4f(66.0f / 255.0f, 139.0f / 255.0f, 202.0f / 255.0f, 1.0f);
+    // A convex polygon uses only the perimeter vertices.  This avoids the
+    // erroneous center-to-boundary triangle that a triangle fan can produce.
+    glBegin(GL_POLYGON);
     for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
         float a = -0.5f * float(M_PI) + float(M_PI) * float(i) / float(CAPSULE_ARC_SEGS);
         glVertex2f(rightCenter + std::cos(a) * r, std::sin(a) * r);
@@ -149,7 +171,7 @@ static void drawCapsule(float x, float y, float length, float height) {
     }
     glEnd();
 
-    glColor4f(0.25f, 0.25f, 0.25f, 0.95f);
+    glColor4f(0.12f, 0.12f, 0.12f, 0.95f);
     glLineWidth(1.0f);
     glBegin(GL_LINE_LOOP);
     for (int i = 0; i <= CAPSULE_ARC_SEGS; ++i) {
@@ -207,6 +229,12 @@ static std::unique_ptr<Node> parseNode(tinyxml2::XMLElement* xmlNode, Node* pare
     return n;
 }
 
+// Set the expanded state of the base node and every descendant.
+static void setExpandedRecursive(Node* n, bool expanded) {
+    n->expanded = expanded;
+    for (auto& ch : n->children) setExpandedRecursive(ch.get(), expanded);
+}
+
 static std::unique_ptr<Node> loadFreeMind(const char* path) {
     tinyxml2::XMLDocument doc;
     if (doc.LoadFile(path) != tinyxml2::XML_SUCCESS) {
@@ -230,6 +258,7 @@ static int computeDepthAndLeaves(Node* n, int depth) {
     if (n->children.empty()) { n->leafCount = 1; return 1; }
 
     int sum = 0;
+    if (!n->expanded) { n->leafCount = 1; return 1; }
     for (auto& ch : n->children) sum += computeDepthAndLeaves(ch.get(), depth + 1);
     n->leafCount = std::max(1, sum);
     return n->leafCount;
@@ -253,6 +282,16 @@ static void assignLinearPositions(Node* n, float& cursor,
     float firstCoord = 0.0f;
     float lastCoord  = 0.0f;
     bool first = true;
+
+    if (!n->expanded) {
+        if (orient == LayoutOrientation::Horizontal) {
+            n->x = levelOffsets[n->depth]; n->y = cursor;
+        } else {
+            n->x = cursor; n->y = -levelOffsets[n->depth];
+        }
+        cursor += SIBLING_GAP;
+        return;
+    }
 
     for (auto& ch : n->children) {
         assignLinearPositions(ch.get(), cursor, orient, levelOffsets);
@@ -281,7 +320,7 @@ static void assignAnglesFromLinks(Node* n) {
         n->angle = 0.0f;
         n->radius = 0.0f;
     }
-    for (auto& ch : n->children) assignAnglesFromLinks(ch.get());
+    if (n->expanded) for (auto& ch : n->children) assignAnglesFromLinks(ch.get());
 }
 
 static void computeLayout() {
@@ -297,7 +336,7 @@ static void computeLayout() {
         if (int(maxLengthByDepth.size()) <= n->depth)
             maxLengthByDepth.resize(n->depth + 1, 0.0f);
         maxLengthByDepth[n->depth] = std::max(maxLengthByDepth[n->depth], capsuleLength(n));
-        for (auto& ch : n->children) stack.push_back(ch.get());
+        if (n->expanded) for (auto& ch : n->children) stack.push_back(ch.get());
     }
 
     std::vector<float> levelOffsets(maxLengthByDepth.size(), 0.0f);
@@ -328,7 +367,7 @@ static void computeLayout() {
             minX = std::min(minX, n->x); maxX = std::max(maxX, n->x);
             minY = std::min(minY, n->y); maxY = std::max(maxY, n->y);
         }
-        for (auto& ch : n->children) stack.push_back(ch.get());
+        if (n->expanded) for (auto& ch : n->children) stack.push_back(ch.get());
     }
     float cx = 0.5f * (minX + maxX);
     float cy = 0.5f * (minY + maxY);
@@ -338,7 +377,7 @@ static void computeLayout() {
         Node* n = stack.back(); stack.pop_back();
         n->x -= cx;
         n->y -= cy;
-        for (auto& ch : n->children) stack.push_back(ch.get());
+        if (n->expanded) for (auto& ch : n->children) stack.push_back(ch.get());
     }
 
     assignAnglesFromLinks(g_root.get());
@@ -411,6 +450,7 @@ static void drawLinkBezier(const Node* parent, const Node* child) {
 }
 
 static void drawEdgesRecursive(const Node* n) {
+    if (!n->expanded) return;
     for (const auto& ch : n->children) {
         glColor4f(0.45f, 0.45f, 0.45f, 0.55f);
         glLineWidth(1.0f);
@@ -434,7 +474,7 @@ static void drawLabelsRecursive(const Node* n) {
 
         float baseAngleDeg = (g_layout == LayoutOrientation::Vertical) ? -90.0f : 0.0f;
         float anglePassed = baseAngleDeg;
-        float screenAngleDeg = anglePassed + g_rotDeg;
+        float screenAngleDeg = anglePassed;
         while (screenAngleDeg > 180.0f) screenAngleDeg -= 360.0f;
         while (screenAngleDeg <= -180.0f) screenAngleDeg += 360.0f;
 
@@ -461,12 +501,58 @@ static void drawLabelsRecursive(const Node* n) {
         ax += -std::sin(a) * baselineOffset;
         ay +=  std::cos(a) * baselineOffset;
 
-        glColor4f(0.10f, 0.10f, 0.10f, 1.0f);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
         drawStrokeStringRotatedAligned(ax, ay, anglePassed, scale,
                                        LABEL_STROKE_FONT, n->text, labelAlign);
     }
 
-    for (const auto& ch : n->children) drawLabelsRecursive(ch.get());
+    if (n->expanded) for (const auto& ch : n->children) drawLabelsRecursive(ch.get());
+}
+
+static constexpr float DISC_RADIUS = 3.5f;
+static constexpr float DISC_GAP = 2.5f;
+
+// The circle is placed immediately to the screen-right side of each capsule.
+static void disclosureCircleCenter(const Node* n, float& cx, float& cy) {
+    float length = capsuleLength(n);
+    if (g_layout == LayoutOrientation::Horizontal) {
+        cx = n->x + length + DISC_GAP + DISC_RADIUS;
+        cy = n->y;
+    } else {
+        cx = n->x + 0.5f * capsuleHeight() + DISC_GAP + DISC_RADIUS;
+        cy = n->y - 0.5f * length;
+    }
+}
+
+static void drawDisclosureCirclesRecursive(const Node* n) {
+    if (!n->children.empty() && labelIsVisible(n)) {
+        float cx, cy;
+        disclosureCircleCenter(n, cx, cy);
+        glColor4f(0.12f, 0.12f, 0.12f, 1.0f);
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex2f(cx, cy);
+        for (int i = 0; i <= 16; ++i) {
+            float a = 2.0f * float(M_PI) * float(i) / 16.0f;
+            glVertex2f(cx + DISC_RADIUS * std::cos(a), cy + DISC_RADIUS * std::sin(a));
+        }
+        glEnd();
+    }
+    if (n->expanded) for (const auto& ch : n->children) drawDisclosureCirclesRecursive(ch.get());
+}
+
+static Node* disclosureCircleAt(Node* n, float x, float y) {
+    if (!n->children.empty() && labelIsVisible(n)) {
+        float cx, cy;
+        disclosureCircleCenter(n, cx, cy);
+        float dx = x - cx, dy = y - cy;
+        if (dx * dx + dy * dy <= DISC_RADIUS * DISC_RADIUS) return n;
+    }
+    if (n->expanded) {
+        for (auto& ch : n->children) {
+            if (Node* hit = disclosureCircleAt(ch.get(), x, y)) return hit;
+        }
+    }
+    return nullptr;
 }
 
 static void setupOrtho() {
@@ -483,7 +569,6 @@ static void setupOrtho() {
     glLoadIdentity();
 
     glTranslatef(-g_panX, -g_panY, 0.0f);
-    glRotatef(g_rotDeg, 0.0f, 0.0f, 1.0f);
 }
 
 static void display() {
@@ -494,6 +579,7 @@ static void display() {
 
     drawEdgesRecursive(g_root.get());
     drawLabelsRecursive(g_root.get());
+    drawDisclosureCirclesRecursive(g_root.get());
 
     glutSwapBuffers();
 }
@@ -513,110 +599,61 @@ static void keyboard(unsigned char key, int, int) {
     if (key == '+' || key == '=') g_zoom = std::min(20.0f, g_zoom * 1.1f);
     if (key == '-' || key == '_') g_zoom = std::max(0.1f,  g_zoom * 0.9f);
 
-    if (key == 'l' || key == 'L') {
-        LABEL_LEAVES_ONLY = !LABEL_LEAVES_ONLY;
-        computeLayout();
-    }
+    if (key == 'l' || key == 'L') { LABEL_LEAVES_ONLY = !LABEL_LEAVES_ONLY; computeLayout(); }
+    if (key == 'v' || key == 'V') { g_layout = LayoutOrientation::Horizontal; computeLayout(); }
+    if (key == 'h' || key == 'H') { g_layout = LayoutOrientation::Vertical; computeLayout(); }
+    if (key == 'e' || key == 'E') { setExpandedRecursive(g_root.get(), true); computeLayout(); }
+    if (key == 'c' || key == 'C') { setExpandedRecursive(g_root.get(), false); computeLayout(); }
 
-    // Toggle layout orientation
-    if (key == 'v' || key == 'V') {
-        g_layout = (g_layout == LayoutOrientation::Horizontal)
-                 ? LayoutOrientation::Vertical
-                 : LayoutOrientation::Horizontal;
-        computeLayout();
-    }
-
-    // Toggle curved/straight links
-    if (key == 'c' || key == 'C') LINKS_CURVED = !LINKS_CURVED;
-
-    // Fullscreen toggle
     if (key == 'f' || key == 'F') {
         if (!g_fullscreen) {
-            g_fullscreen = true;
-            g_winW_prev = g_winW;
-            g_winH_prev = g_winH;
-            g_winX = glutGet(GLUT_WINDOW_X);
-            g_winY = glutGet(GLUT_WINDOW_Y);
+            g_fullscreen = true; g_winW_prev = g_winW; g_winH_prev = g_winH;
+            g_winX = glutGet(GLUT_WINDOW_X); g_winY = glutGet(GLUT_WINDOW_Y);
             glutFullScreen();
         } else {
-            g_fullscreen = false;
-            glutReshapeWindow(g_winW_prev, g_winH_prev);
+            g_fullscreen = false; glutReshapeWindow(g_winW_prev, g_winH_prev);
             glutPositionWindow(g_winX, g_winY);
         }
     }
-
     glutPostRedisplay();
 }
 
 static void mouse(int button, int state, int x, int y) {
     if (button == GLUT_MIDDLE_BUTTON) {
-        if (state == GLUT_DOWN) {
-            g_dragMode = DragMode::Pan;
-            g_lastMouseX = x;
-            g_lastMouseY = y;
-        } else if (g_dragMode == DragMode::Pan) {
-            g_dragMode = DragMode::None;
+        if (state == GLUT_DOWN) { g_dragMode = DragMode::Pan; g_lastMouseX = x; g_lastMouseY = y; }
+        else if (g_dragMode == DragMode::Pan) g_dragMode = DragMode::None;
+    }
+
+    if (state == GLUT_DOWN && button == GLUT_LEFT_BUTTON) {
+        float aspect = (g_winH != 0) ? float(g_winW) / float(g_winH) : 1.0f;
+        float halfH = BASE_HALF_H / g_zoom;
+        float halfW = halfH * aspect;
+        // Convert window pixels to unrotated world coordinates used by the graph.
+        float worldX = -halfW + 2.0f * halfW * float(x) / float(std::max(1, g_winW)) + g_panX;
+        float worldY =  halfH - 2.0f * halfH * float(y) / float(std::max(1, g_winH)) + g_panY;
+        if (Node* hit = disclosureCircleAt(g_root.get(), worldX, worldY)) {
+            hit->expanded = !hit->expanded;
+            computeLayout();
+            glutPostRedisplay();
+            return;
         }
     }
 
-    if (button == GLUT_RIGHT_BUTTON) {
-        if (state == GLUT_DOWN) {
-            g_dragMode = DragMode::Rotate;
-            g_lastMouseX = x;
-            g_lastMouseY = y;
-        } else if (g_dragMode == DragMode::Rotate) {
-            g_dragMode = DragMode::None;
-        }
-    }
-
+    // Right-click does not initiate rotation.  Button values 3/4 remain wheel zoom events in GLUT.
     if (state == GLUT_DOWN) {
-        if (button == 3) {
-            g_zoom = std::min(20.0f, g_zoom * 1.1f);
-            glutPostRedisplay();
-        } else if (button == 4) {
-            g_zoom = std::max(0.1f,  g_zoom * 0.9f);
-            glutPostRedisplay();
-        }
+        if (button == 3) { g_zoom = std::min(20.0f, g_zoom * 1.1f); glutPostRedisplay(); }
+        else if (button == 4) { g_zoom = std::max(0.1f, g_zoom * 0.9f); glutPostRedisplay(); }
     }
 }
 
 static void motion(int x, int y) {
-    if (g_dragMode == DragMode::None) return;
-
-    int dx = x - g_lastMouseX;
-    int dy = y - g_lastMouseY;
-
+    if (g_dragMode != DragMode::Pan) return;
+    int dx = x - g_lastMouseX, dy = y - g_lastMouseY;
     float viewHalfH = BASE_HALF_H / g_zoom;
     float worldPerPixel = (2.0f * viewHalfH) / float(std::max(1, g_winH));
-
-    if (g_dragMode == DragMode::Pan) {
-        g_panX -= float(dx) * worldPerPixel;
-        g_panY += float(dy) * worldPerPixel;
-    } else if (g_dragMode == DragMode::Rotate) {
-        // The centered hierarchy origin appears at this screen-space point
-        // after the current pan transform.
-        float centerX = 0.5f * float(g_winW) - g_panX / worldPerPixel;
-        float centerY = 0.5f * float(g_winH) + g_panY / worldPerPixel;
-
-        float oldAngle = std::atan2(float(g_lastMouseY) - centerY,
-                                    float(g_lastMouseX) - centerX);
-        float newAngle = std::atan2(float(y) - centerY,
-                                    float(x) - centerX);
-        float deltaDeg = (newAngle - oldAngle) * (180.0f / float(M_PI));
-
-        // Normalize across the atan2 discontinuity so rotation remains smooth.
-        if (deltaDeg > 180.0f) deltaDeg -= 360.0f;
-        else if (deltaDeg < -180.0f) deltaDeg += 360.0f;
-
-        // Screen-space angles increase clockwise because Y points downward;
-        // OpenGL's positive Z rotation is counter-clockwise.
-        g_rotDeg -= deltaDeg;
-        if (g_rotDeg > 180.0f) g_rotDeg -= 360.0f;
-        else if (g_rotDeg < -180.0f) g_rotDeg += 360.0f;
-    }
-
-    g_lastMouseX = x;
-    g_lastMouseY = y;
+    g_panX -= float(dx) * worldPerPixel;
+    g_panY += float(dy) * worldPerPixel;
+    g_lastMouseX = x; g_lastMouseY = y;
     glutPostRedisplay();
 }
 
