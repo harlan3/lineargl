@@ -512,16 +512,15 @@ static void drawLabelsRecursive(const Node* n) {
 static constexpr float DISC_RADIUS = 3.5f;
 static constexpr float DISC_GAP = 2.5f;
 
-// The circle is placed immediately to the screen-right side of each capsule.
+// Place the circle just beyond the capsule endpoint along the hierarchy:
+// to the right in horizontal mode and directly below in vertical mode.
+// Drawing and mouse hit-testing both use this same center.
 static void disclosureCircleCenter(const Node* n, float& cx, float& cy) {
-    float length = capsuleLength(n);
-    if (g_layout == LayoutOrientation::Horizontal) {
-        cx = n->x + length + DISC_GAP + DISC_RADIUS;
-        cy = n->y;
-    } else {
-        cx = n->x + 0.5f * capsuleHeight() + DISC_GAP + DISC_RADIUS;
-        cy = n->y - 0.5f * length;
-    }
+    float ux, uy;
+    hierarchyAxis(ux, uy);
+    float distance = capsuleLength(n) + DISC_GAP + DISC_RADIUS;
+    cx = n->x + ux * distance;
+    cy = n->y + uy * distance;
 }
 
 static void drawDisclosureCirclesRecursive(const Node* n) {
